@@ -1,12 +1,17 @@
 import React, { useState, useRef } from 'react';
-import { translations } from '../utils/i18n.js';
-import { BatchUrlItem, ExtractionOptions, ExtractedTable } from '../types/table.js';
+import { getTranslations } from '../utils/i18n.js';
+import { AppLanguage, BatchUrlItem, ExtractionOptions, ExtractedTable } from '../types/table.js';
 import { createMergedCsv, tableToCsv, sanitizeFilename, downloadFile } from '../utils/csvExporter.js';
-import { exportBatchToXlsx } from '../utils/excelExporter.js';
+import {
+  exportBatchToXlsx,
+  buildBatchXlsxBuffer,
+  buildTableXlsxBuffer,
+} from '../utils/excelExporter.js';
 import JSZip from 'jszip';
 import {
   Layers,
   Play,
+  Pause,
   Square,
   Download,
   Archive,
@@ -22,12 +27,15 @@ import {
   Trash2,
   FileText,
   Route,
-  ShieldCheck,
+  AlertTriangle,
 } from 'lucide-react';
 
 interface BatchProcessorProps {
   options: ExtractionOptions;
-  onSelectTableForPreview: (table: ExtractedTable, pageTitle: string, sourceUrl: string) => void;
+  lang: AppLanguage;
+  onSelectUrlForPreview: (tables: ExtractedTable[], pageTitle: string, sourceUrl: string) => void;
+  onBackToAllUrls?: () => void;
+  previewedUrl?: string | null;
   onBatchFinished?: (allTables: ExtractedTable[], items: BatchUrlItem[]) => void;
 }
 
@@ -37,18 +45,24 @@ const SAMPLE_BATCH_URLS = [
   'https://en.wikipedia.org/wiki/List_of_European_countries_by_population'
 ];
 
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
 export const BatchProcessor: React.FC<BatchProcessorProps> = ({
   options,
-  onSelectTableForPreview,
+  lang,
+  onSelectUrlForPreview,
+  onBackToAllUrls,
+  previewedUrl,
   onBatchFinished,
 }) => {
-  const t = translations;
+  const t = getTranslations(lang);
   const [urlsInput, setUrlsInput] = useState('');
   const [isRunning, setIsRunning] = useState(false);
+  const [isPaused, setIsPaused] = useState(false);
   const [items, setItems] = useState<BatchUrlItem[]>([]);
-  const [currentIndex, setCurrentIndex] = useState<number | null>(null);
   const [isZipping, setIsZipping] = useState(false);
   const cancelRequestedRef = useRef(false);
+  const pausedRef = useRef(false);
 
   // Parse entered URLs and remove duplicates
   const rawUrls = urlsInput
@@ -63,101 +77,137 @@ export const BatchProcessor: React.FC<BatchProcessorProps> = ({
     setUrlsInput(SAMPLE_BATCH_URLS.join('\n'));
   };
 
+  const handleTogglePause = () => {
+    const next = !pausedRef.current;
+    pausedRef.current = next;
+    setIsPaused(next);
+  };
+
   const processItemsList = async (targetItems: BatchUrlItem[]) => {
     cancelRequestedRef.current = false;
+    pausedRef.current = false;
+    setIsPaused(false);
     setIsRunning(true);
 
-    const successfulItems: BatchUrlItem[] = targetItems.filter(i => i.status === 'success');
-    const allCollectedTables: ExtractedTable[] = [];
-    targetItems.forEach(it => {
-      if (it.tables && it.tables.length > 0) allCollectedTables.push(...it.tables);
-    });
-
+    const latestItems: BatchUrlItem[] = [...targetItems];
+    const indicesToProcess: number[] = [];
     for (let i = 0; i < targetItems.length; i++) {
-      if (cancelRequestedRef.current) break;
-
-      const item = targetItems[i];
-      // Only process pending or error items
-      if (item.status === 'success') continue;
-
-      const globalIndex = items.findIndex(it => it.id === item.id);
-      setCurrentIndex(globalIndex >= 0 ? globalIndex : i);
-
-      setItems(prev =>
-        prev.map(it => (it.id === item.id ? { ...it, status: 'processing' } : it))
-      );
-
-      let formattedUrl = item.url;
-      if (!/^https?:\/\//i.test(formattedUrl)) {
-        formattedUrl = 'https://' + formattedUrl;
-      }
-
-      try {
-        const response = await fetch('/api/extract', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            url: formattedUrl,
-            options,
-          }),
-        });
-
-        const data = await response.json();
-
-        if (cancelRequestedRef.current) break;
-
-        if (!response.ok || !data.success) {
-          throw new Error(data.error || 'Failed to extract tables');
-        }
-
-        const extractedTables: ExtractedTable[] = data.tables || [];
-
-        const updatedItem: BatchUrlItem = {
-          ...item,
-          status: 'success',
-          pageTitle: data.pageTitle || 'Web Page',
-          tables: extractedTables,
-          tableCount: extractedTables.length,
-          hops: data.hops || [],
-          error: undefined,
-        };
-
-        successfulItems.push(updatedItem);
-        allCollectedTables.push(...extractedTables);
-
-        setItems(prev =>
-          prev.map(it => (it.id === item.id ? updatedItem : it))
-        );
-      } catch (err: unknown) {
-        if (cancelRequestedRef.current) break;
-
-        const error = err as Error;
-        const failedItem: BatchUrlItem = {
-          ...item,
-          status: 'error',
-          error: error.message || 'Network / parsing error',
-          tables: [],
-          tableCount: 0,
-        };
-
-        setItems(prev =>
-          prev.map(it => (it.id === item.id ? failedItem : it))
-        );
+      if (targetItems[i].status !== 'success') {
+        indicesToProcess.push(i);
       }
     }
 
-    setIsRunning(false);
-    setCurrentIndex(null);
+    const workerCount = Math.max(1, Math.min(5, options.concurrency ?? 3));
+    const delayMs = Math.max(0, options.requestDelayMs ?? 0);
+    let cursor = 0;
 
-    if (onBatchFinished && allCollectedTables.length > 0) {
-      onBatchFinished(allCollectedTables, items);
+    const runWorker = async () => {
+      while (true) {
+        if (cancelRequestedRef.current) break;
+
+        while (pausedRef.current && !cancelRequestedRef.current) {
+          await sleep(150);
+        }
+        if (cancelRequestedRef.current) break;
+
+        const queuePos = cursor++;
+        if (queuePos >= indicesToProcess.length) break;
+
+        const i = indicesToProcess[queuePos];
+        const item = latestItems[i];
+        if (!item) continue;
+
+        if (delayMs > 0 && queuePos > 0) {
+          await sleep(delayMs);
+        }
+        if (cancelRequestedRef.current) break;
+
+        latestItems[i] = { ...item, status: 'processing' };
+        setItems([...latestItems]);
+
+        let formattedUrl = item.url;
+        if (!/^https?:\/\//i.test(formattedUrl)) {
+          formattedUrl = 'https://' + formattedUrl;
+        }
+
+        try {
+          const response = await fetch('/api/extract', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              url: formattedUrl,
+              options,
+            }),
+          });
+
+          const data = await response.json();
+
+          if (cancelRequestedRef.current) break;
+
+          if (!response.ok || !data.success) {
+            throw new Error(data.error || 'Failed to extract tables');
+          }
+
+          const extractedTables: ExtractedTable[] = (data.tables || []).map(
+            (tbl: ExtractedTable) => ({
+              ...tbl,
+              sourceUrl: tbl.sourceUrl || formattedUrl,
+              pageTitle: tbl.pageTitle || data.pageTitle || 'Web Page',
+            })
+          );
+
+          latestItems[i] = {
+            ...item,
+            status: 'success',
+            pageTitle: data.pageTitle || 'Web Page',
+            tables: extractedTables,
+            tableCount: extractedTables.length,
+            hops: data.hops || [],
+            jsRenderedLikely: Boolean(data.jsRenderedLikely),
+            error: undefined,
+          };
+          setItems([...latestItems]);
+        } catch (err: unknown) {
+          if (cancelRequestedRef.current) break;
+
+          const error = err as Error;
+          latestItems[i] = {
+            ...item,
+            status: 'error',
+            error: error.message || 'Network / parsing error',
+            tables: [],
+            tableCount: 0,
+          };
+          setItems([...latestItems]);
+        }
+      }
+    };
+
+    const workers = Array.from(
+      { length: Math.min(workerCount, Math.max(1, indicesToProcess.length)) },
+      () => runWorker()
+    );
+    await Promise.all(workers);
+
+    pausedRef.current = false;
+    setIsPaused(false);
+    setIsRunning(false);
+
+    const allCollectedTables: ExtractedTable[] = [];
+    latestItems.forEach((it) => {
+      if (it.status === 'success' && it.tables?.length) {
+        allCollectedTables.push(...it.tables);
+      }
+    });
+
+    if (onBatchFinished && (allCollectedTables.length > 0 || latestItems.some(it => it.jsRenderedLikely))) {
+      onBatchFinished(allCollectedTables, latestItems);
     }
   };
 
   const handleStartBatch = async () => {
     if (parsedUrls.length === 0 || isRunning) return;
 
-    // Initialize items
     const initialItems: BatchUrlItem[] = parsedUrls.map((url, idx) => ({
       id: `batch-${idx + 1}-${Date.now()}`,
       url,
@@ -173,7 +223,6 @@ export const BatchProcessor: React.FC<BatchProcessorProps> = ({
     const failedItems = items.filter(it => it.status === 'error');
     if (failedItems.length === 0 || isRunning) return;
 
-    // Reset failed items to pending
     const resetItems = items.map(it =>
       it.status === 'error' ? { ...it, status: 'pending' as const, error: undefined } : it
     );
@@ -188,9 +237,12 @@ export const BatchProcessor: React.FC<BatchProcessorProps> = ({
 
   const handleCancelBatch = () => {
     cancelRequestedRef.current = true;
+    pausedRef.current = false;
+    setIsPaused(false);
     setIsRunning(false);
-    setCurrentIndex(null);
   };
+
+  const includeStatusTag = options.includeStatusTag ?? true;
 
   // Stats calculation
   const totalCompleted = items.filter(
@@ -205,7 +257,7 @@ export const BatchProcessor: React.FC<BatchProcessorProps> = ({
   const progressPercent =
     items.length > 0 ? Math.round((totalCompleted / items.length) * 100) : 0;
 
-  // Download All as ZIP
+  // Download All as ZIP (styled XLSX + CSV)
   const handleDownloadZip = async () => {
     const successItems = items.filter(
       item => item.status === 'success' && (item.tables?.length || 0) > 0
@@ -223,10 +275,17 @@ export const BatchProcessor: React.FC<BatchProcessorProps> = ({
         const safeDomain = sanitizeFilename(urlDomain, 'domain');
 
         item.tables?.forEach((table, tblIdx) => {
-          const csv = tableToCsv(table, { delimiter: ',', includeBom: true });
           const safeName = sanitizeFilename(table.name || `table_${tblIdx + 1}`);
-          const filename = `${urlIdx + 1}_${safeDomain}_table${tblIdx + 1}_${safeName}.csv`;
-          zip.file(filename, csv);
+          const baseName = `${urlIdx + 1}_${safeDomain}_table${tblIdx + 1}_${safeName}`;
+          const csv = tableToCsv(table, {
+            delimiter: ',',
+            includeBom: true,
+            includeStatusTag,
+          });
+          zip.file(`csv/${baseName}.csv`, csv);
+
+          const xlsxBuf = buildTableXlsxBuffer(table, { includeStatusTag });
+          zip.file(`xlsx/${baseName}.xlsx`, xlsxBuf);
         });
       });
 
@@ -236,9 +295,21 @@ export const BatchProcessor: React.FC<BatchProcessorProps> = ({
           pageTitle: item.pageTitle,
           tables: item.tables || [],
         })),
-        { delimiter: ',', includeBom: true }
+        { delimiter: ',', includeBom: true, includeStatusTag }
       );
       zip.file('_merged_all_tables.csv', mergedCsv);
+
+      const mergedXlsx = buildBatchXlsxBuffer(
+        successItems.map(item => ({
+          url: item.url,
+          pageTitle: item.pageTitle,
+          tables: item.tables || [],
+        })),
+        { includeStatusTag }
+      );
+      if (mergedXlsx) {
+        zip.file('_merged_all_tables.xlsx', mergedXlsx);
+      }
 
       const summaryText = generateLogReportContent();
       zip.file('batch_summary.txt', summaryText);
@@ -316,6 +387,9 @@ Total Tables Found: ${totalTablesCount}
         report += `  Target URL:     ${item.url}\n`;
         report += `  Page Title:     ${item.pageTitle || 'Untitled Page'}\n`;
         report += `  Tables Found:   ${item.tables?.length || 0}\n`;
+        if (item.jsRenderedLikely) {
+          report += `  SPA Warning:    Page likely renders data via JavaScript (try rendered HTML or AI Parser).\n`;
+        }
         if (item.hops && item.hops.length > 0) {
           report += `  HopTrace (${item.hops.length} Hops):\n`;
           item.hops.forEach(h => {
@@ -376,7 +450,7 @@ END OF LOG REPORT
         pageTitle: item.pageTitle,
         tables: item.tables || [],
       })),
-      { delimiter: ',', includeBom: true }
+      { delimiter: ',', includeBom: true, includeStatusTag }
     );
 
     const filename = `merged_batch_tables_${new Date().toISOString().slice(0, 10)}.csv`;
@@ -396,7 +470,8 @@ END OF LOG REPORT
         pageTitle: item.pageTitle,
         tables: item.tables || [],
       })),
-      `batch_tables_styled_${new Date().toISOString().slice(0, 10)}.xlsx`
+      `batch_tables_styled_${new Date().toISOString().slice(0, 10)}.xlsx`,
+      { includeStatusTag }
     );
   };
 
@@ -454,14 +529,33 @@ END OF LOG REPORT
 
           <div className="flex items-center gap-2">
             {isRunning ? (
-              <button
-                type="button"
-                onClick={handleCancelBatch}
-                className="h-10 px-4 rounded-lg bg-red-600 hover:bg-red-700 text-white font-medium text-xs flex items-center gap-1.5 transition-colors cursor-pointer"
-              >
-                <Square className="w-3.5 h-3.5" />
-                <span>{t.batchCancel}</span>
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={handleTogglePause}
+                  className="h-10 px-4 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-medium text-xs flex items-center gap-1.5 transition-colors cursor-pointer"
+                >
+                  {isPaused ? (
+                    <>
+                      <Play className="w-3.5 h-3.5 fill-current" />
+                      <span>{t.batchResume}</span>
+                    </>
+                  ) : (
+                    <>
+                      <Pause className="w-3.5 h-3.5" />
+                      <span>{t.batchPause}</span>
+                    </>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleCancelBatch}
+                  className="h-10 px-4 rounded-lg bg-red-600 hover:bg-red-700 text-white font-medium text-xs flex items-center gap-1.5 transition-colors cursor-pointer"
+                >
+                  <Square className="w-3.5 h-3.5" />
+                  <span>{t.batchCancel}</span>
+                </button>
+              </>
             ) : (
               <button
                 type="button"
@@ -482,18 +576,25 @@ END OF LOG REPORT
         <div className="p-4 bg-blue-50/70 border border-blue-200 rounded-xl space-y-2">
           <div className="flex items-center justify-between text-xs text-blue-900 font-medium">
             <span className="flex items-center gap-2">
-              <Loader2 className="w-4 h-4 animate-spin text-blue-600" />
+              {isPaused ? (
+                <Pause className="w-4 h-4 text-amber-600" />
+              ) : (
+                <Loader2 className="w-4 h-4 animate-spin text-blue-600" />
+              )}
               <span>
-                {t.batchProgress
-                  .replace('{current}', String((currentIndex ?? 0) + 1))
+                {isPaused ? t.batchPause : t.batchProgress
+                  .replace('{current}', String(Math.min(totalCompleted + 1, items.length)))
                   .replace('{total}', String(items.length))}
+              </span>
+              <span className="text-[11px] font-mono text-blue-700">
+                ({options.concurrency ?? 3}x parallel)
               </span>
             </span>
             <span className="font-mono tabular-nums">{progressPercent}%</span>
           </div>
           <div className="w-full bg-blue-200/60 rounded-full h-2 overflow-hidden">
             <div
-              className="bg-blue-600 h-2 rounded-full transition-all duration-300"
+              className={`h-2 rounded-full transition-all duration-300 ${isPaused ? 'bg-amber-500' : 'bg-blue-600'}`}
               style={{ width: `${progressPercent}%` }}
             />
           </div>
@@ -519,6 +620,17 @@ END OF LOG REPORT
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
+              {previewedUrl && onBackToAllUrls && (
+                <button
+                  type="button"
+                  onClick={onBackToAllUrls}
+                  className="flex items-center gap-1.5 px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white font-medium text-xs rounded-lg transition-colors shadow-xs cursor-pointer"
+                >
+                  <Layers className="w-3.5 h-3.5" />
+                  <span>{t.backToAllUrls}</span>
+                </button>
+              )}
+
               {totalFailed > 0 && !isRunning && (
                 <button
                   type="button"
@@ -561,10 +673,10 @@ END OF LOG REPORT
                     onClick={handleDownloadMergedXlsx}
                     disabled={isRunning}
                     className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 text-white font-medium text-xs rounded-lg transition-colors shadow-xs cursor-pointer"
-                    title="Download styled Excel workbook (.xlsx) with preserved row colors and multiple worksheets"
+                    title={t.excelArabicNote}
                   >
                     <FileSpreadsheet className="w-3.5 h-3.5" />
-                    <span>Download Excel (.xlsx)</span>
+                    <span>{t.batchDownloadMergedXlsx}</span>
                   </button>
                 </>
               )}
@@ -601,7 +713,11 @@ END OF LOG REPORT
               <div
                 key={item.id}
                 className={`p-3 transition-colors flex flex-wrap items-center justify-between gap-3 text-xs ${
-                  item.status === 'error' ? 'bg-red-50/70 border-l-4 border-l-red-500' : 'hover:bg-slate-50/70'
+                  item.status === 'error'
+                    ? 'bg-red-50/70 border-l-4 border-l-red-500'
+                    : previewedUrl === item.url
+                    ? 'bg-blue-50/70 border-l-4 border-l-blue-600'
+                    : 'hover:bg-slate-50/70'
                 }`}
               >
                 <div className="flex items-center gap-2.5 min-w-0 flex-1">
@@ -669,6 +785,16 @@ END OF LOG REPORT
                     </span>
                   )}
 
+                  {item.jsRenderedLikely && (
+                    <span
+                      className="inline-flex items-center gap-1 text-[10px] font-semibold text-amber-800 bg-amber-50 border border-amber-300 px-2 py-0.5 rounded"
+                      title={t.jsRenderedWarning}
+                    >
+                      <AlertTriangle className="w-3 h-3 text-amber-600" />
+                      <span>SPA / JS</span>
+                    </span>
+                  )}
+
                   {item.status === 'success' && (
                     <span className="font-mono text-[11px] text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-100">
                       {item.tableCount} tables
@@ -681,23 +807,38 @@ END OF LOG REPORT
                     </span>
                   )}
 
-                  {item.status === 'success' && item.tables && item.tables.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        onSelectTableForPreview(
-                          item.tables![0],
-                          item.pageTitle || 'Web Page',
-                          item.url
-                        )
-                      }
-                      className="flex items-center gap-1 px-2 py-1 text-[11px] text-blue-600 hover:bg-blue-50 border border-blue-200 rounded transition-colors cursor-pointer"
-                      title="Preview in editor"
-                    >
-                      <Eye className="w-3 h-3" />
-                      <span>Preview</span>
-                    </button>
-                  )}
+                  {item.status === 'success' && item.tables && item.tables.length > 0 && (() => {
+                    const isPreviewingThis = previewedUrl === item.url;
+                    return (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (isPreviewingThis && onBackToAllUrls) {
+                            onBackToAllUrls();
+                          } else {
+                            onSelectUrlForPreview(
+                              item.tables!,
+                              item.pageTitle || 'Web Page',
+                              item.url
+                            );
+                          }
+                        }}
+                        className={`flex items-center gap-1 px-2 py-1 text-[11px] border rounded transition-colors cursor-pointer ${
+                          isPreviewingThis
+                            ? 'bg-blue-600 text-white border-blue-600 hover:bg-blue-700'
+                            : 'text-blue-600 hover:bg-blue-50 border-blue-200'
+                        }`}
+                        title={
+                          isPreviewingThis
+                            ? t.backToAllUrls
+                            : `Preview ${item.tables.length} table(s)`
+                        }
+                      >
+                        <Eye className="w-3 h-3" />
+                        <span>{isPreviewingThis ? t.showingPreviewBtn : t.previewBtn}</span>
+                      </button>
+                    );
+                  })()}
                 </div>
               </div>
             ))}

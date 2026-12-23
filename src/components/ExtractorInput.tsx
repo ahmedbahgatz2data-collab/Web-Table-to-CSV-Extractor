@@ -1,7 +1,18 @@
-import React, { useState, useRef } from 'react';
-import { translations } from '../utils/i18n.js';
-import { ExtractionOptions, ExtractedTable, BatchUrlItem } from '../types/table.js';
+import React, { useState, useRef, useEffect } from 'react';
+import { getTranslations } from '../utils/i18n.js';
+import {
+  AppLanguage,
+  ExtractionOptions,
+  ExtractedTable,
+  BatchUrlItem,
+  SiteTemplate,
+} from '../types/table.js';
 import { BatchProcessor } from './BatchProcessor.js';
+import {
+  loadSiteTemplates,
+  saveSiteTemplate,
+  deleteSiteTemplate,
+} from '../utils/storage.js';
 import {
   Layers,
   Code2,
@@ -12,37 +23,68 @@ import {
   Sparkles,
   ShieldCheck,
   Shield,
+  Bookmark,
+  Plus,
+  Trash2,
 } from 'lucide-react';
 
 interface ExtractorInputProps {
   onExtract: (payload: { html?: string; options: ExtractionOptions }) => Promise<void>;
   isLoading: boolean;
   onSwitchToAi: () => void;
-  onBatchPreviewTable?: (table: ExtractedTable, pageTitle: string, sourceUrl: string) => void;
+  onBatchPreviewUrl?: (tables: ExtractedTable[], pageTitle: string, sourceUrl: string) => void;
+  onBackToAllBatch?: () => void;
+  previewedUrl?: string | null;
   onBatchFinished?: (allTables: ExtractedTable[], items: BatchUrlItem[]) => void;
+  lang: AppLanguage;
+  options: ExtractionOptions;
+  onOptionsChange: (next: ExtractionOptions) => void;
 }
 
 export const ExtractorInput: React.FC<ExtractorInputProps> = ({
   onExtract,
   isLoading,
   onSwitchToAi,
-  onBatchPreviewTable,
+  onBatchPreviewUrl,
+  onBackToAllBatch,
+  previewedUrl,
   onBatchFinished,
+  lang,
+  options,
+  onOptionsChange,
 }) => {
-  const t = translations;
+  const t = getTranslations(lang);
   const [activeTab, setActiveTab] = useState<'batch' | 'html' | 'file'>('batch');
   const [htmlInput, setHtmlInput] = useState('');
   const [showOptions, setShowOptions] = useState(false);
   const [fileName, setFileName] = useState('');
+  const [templates, setTemplates] = useState<SiteTemplate[]>([]);
+  const [newTemplateName, setNewTemplateName] = useState('');
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  const [options, setOptions] = useState<ExtractionOptions>({
-    cleanWhitespace: true,
-    extractLinks: false,
-    autoDetectHeaders: true,
-    minRows: 1,
-    stealthMode: true,
-  });
+  useEffect(() => {
+    setTemplates(loadSiteTemplates());
+  }, []);
+
+  const updateOptions = (patch: Partial<ExtractionOptions>) => {
+    onOptionsChange({ ...options, ...patch });
+  };
+
+  const handleSaveTemplate = () => {
+    const trimmed = newTemplateName.trim();
+    if (!trimmed) return;
+    const next = saveSiteTemplate(trimmed, options);
+    setTemplates(next);
+    setNewTemplateName('');
+  };
+
+  const handleDeleteTemplate = (id: string) => {
+    setTemplates(deleteSiteTemplate(id));
+  };
+
+  const handleApplyTemplate = (tpl: SiteTemplate) => {
+    onOptionsChange({ ...options, ...tpl.options });
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -115,15 +157,14 @@ export const ExtractorInput: React.FC<ExtractorInputProps> = ({
           </button>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           {/* Quick Stealth Mode Toggle */}
           <button
             type="button"
             onClick={() =>
-              setOptions((prev) => ({
-                ...prev,
-                stealthMode: prev.stealthMode === false ? true : false,
-              }))
+              updateOptions({
+                stealthMode: options.stealthMode === false ? true : false,
+              })
             }
             className={`flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border transition-all cursor-pointer ${
               options.stealthMode !== false
@@ -135,12 +176,12 @@ export const ExtractorInput: React.FC<ExtractorInputProps> = ({
             {options.stealthMode !== false ? (
               <>
                 <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
-                <span>Stealth Mode: ON</span>
+                <span>{t.stealthOn}</span>
               </>
             ) : (
               <>
                 <Shield className="w-3.5 h-3.5 text-slate-400" />
-                <span>Stealth Mode: OFF</span>
+                <span>{t.stealthOff}</span>
               </>
             )}
           </button>
@@ -179,16 +220,16 @@ export const ExtractorInput: React.FC<ExtractorInputProps> = ({
                 <ShieldCheck className="w-4 h-4" />
               </div>
               <div>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <span className="font-semibold text-slate-900 text-xs sm:text-sm">
                     Stealth Mode (Apify got-scraping + HTTP/2 + HopTrace)
                   </span>
                   <span className="text-[10px] font-bold px-2 py-0.5 bg-emerald-100 text-emerald-800 rounded-full border border-emerald-300">
-                    {options.stealthMode !== false ? 'Active · Anti-Bot Bypass' : 'Disabled · Normal Fetch'}
+                    {options.stealthMode !== false ? t.stealthActiveBadge : t.stealthDisabledBadge}
                   </span>
                 </div>
                 <p className="text-[11px] text-slate-600 mt-1 leading-relaxed">
-                  تجاوز حظر المواقع عبر محاكاة بصمة متصفح حقيقي (Chrome / Edge TLS JA3) + تفعيل HTTP/2 + تتبع مسار التحويلات قفزة بقفزة (HopTrace حتى 10 قفزات) لتجاوز حظر Cloudflare و Akamai.
+                  {t.stealthDesc}
                 </p>
               </div>
             </div>
@@ -197,21 +238,18 @@ export const ExtractorInput: React.FC<ExtractorInputProps> = ({
               <input
                 type="checkbox"
                 checked={options.stealthMode !== false}
-                onChange={(e) =>
-                  setOptions({ ...options, stealthMode: e.target.checked })
-                }
+                onChange={(e) => updateOptions({ stealthMode: e.target.checked })}
                 className="sr-only peer"
               />
               <div className="w-11 h-6 bg-slate-300 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:start-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-emerald-600"></div>
             </label>
           </div>
+
           <label className="flex items-center gap-2.5 cursor-pointer">
             <input
               type="checkbox"
               checked={options.cleanWhitespace}
-              onChange={(e) =>
-                setOptions({ ...options, cleanWhitespace: e.target.checked })
-              }
+              onChange={(e) => updateOptions({ cleanWhitespace: e.target.checked })}
               className="w-4 h-4 text-blue-600 rounded border-slate-300 focus:ring-blue-500"
             />
             <span className="text-slate-700">{t.cleanWhitespace}</span>
@@ -221,9 +259,7 @@ export const ExtractorInput: React.FC<ExtractorInputProps> = ({
             <input
               type="checkbox"
               checked={options.extractLinks}
-              onChange={(e) =>
-                setOptions({ ...options, extractLinks: e.target.checked })
-              }
+              onChange={(e) => updateOptions({ extractLinks: e.target.checked })}
               className="w-4 h-4 text-blue-600 rounded border-slate-300 focus:ring-blue-500"
             />
             <span className="text-slate-700">{t.extractLinks}</span>
@@ -233,9 +269,7 @@ export const ExtractorInput: React.FC<ExtractorInputProps> = ({
             <input
               type="checkbox"
               checked={options.autoDetectHeaders}
-              onChange={(e) =>
-                setOptions({ ...options, autoDetectHeaders: e.target.checked })
-              }
+              onChange={(e) => updateOptions({ autoDetectHeaders: e.target.checked })}
               className="w-4 h-4 text-blue-600 rounded border-slate-300 focus:ring-blue-500"
             />
             <span className="text-slate-700">{t.autoDetectHeaders}</span>
@@ -245,12 +279,20 @@ export const ExtractorInput: React.FC<ExtractorInputProps> = ({
             <input
               type="checkbox"
               checked={options.extractRowStatus ?? true}
-              onChange={(e) =>
-                setOptions({ ...options, extractRowStatus: e.target.checked })
-              }
+              onChange={(e) => updateOptions({ extractRowStatus: e.target.checked })}
               className="w-4 h-4 text-amber-600 rounded border-slate-300 focus:ring-amber-500"
             />
-            <span className="text-slate-700">Extract Row Tags & Colors (e.g. NotRecommended)</span>
+            <span className="text-slate-700">{t.extractRowStatus}</span>
+          </label>
+
+          <label className="flex items-center gap-2.5 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={options.includeStatusTag ?? true}
+              onChange={(e) => updateOptions({ includeStatusTag: e.target.checked })}
+              className="w-4 h-4 text-emerald-600 rounded border-slate-300 focus:ring-emerald-500"
+            />
+            <span className="text-slate-700">{t.includeStatusTag}</span>
           </label>
 
           <div className="flex items-center gap-2">
@@ -261,12 +303,44 @@ export const ExtractorInput: React.FC<ExtractorInputProps> = ({
               max={50}
               value={options.minRows}
               onChange={(e) =>
-                setOptions({
-                  ...options,
+                updateOptions({
                   minRows: Math.max(1, parseInt(e.target.value) || 1),
                 })
               }
               className="w-16 h-7 px-2 border border-slate-300 rounded bg-white text-slate-800 text-xs font-mono"
+            />
+          </div>
+
+          <div className="flex items-center gap-2">
+            <span className="text-slate-700 whitespace-nowrap">{t.concurrencyLabel}:</span>
+            <input
+              type="number"
+              min={1}
+              max={5}
+              value={options.concurrency ?? 3}
+              onChange={(e) =>
+                updateOptions({
+                  concurrency: Math.max(1, Math.min(5, parseInt(e.target.value) || 1)),
+                })
+              }
+              className="w-16 h-7 px-2 border border-slate-300 rounded bg-white text-slate-800 text-xs font-mono"
+            />
+          </div>
+
+          <div className="flex items-center gap-2">
+            <span className="text-slate-700 whitespace-nowrap">{t.delayLabel}:</span>
+            <input
+              type="number"
+              min={0}
+              max={5000}
+              step={100}
+              value={options.requestDelayMs ?? 0}
+              onChange={(e) =>
+                updateOptions({
+                  requestDelayMs: Math.max(0, Math.min(5000, parseInt(e.target.value) || 0)),
+                })
+              }
+              className="w-20 h-7 px-2 border border-slate-300 rounded bg-white text-slate-800 text-xs font-mono"
             />
           </div>
 
@@ -278,11 +352,73 @@ export const ExtractorInput: React.FC<ExtractorInputProps> = ({
               type="text"
               value={options.targetHeaderKeyword || ''}
               onChange={(e) =>
-                setOptions({ ...options, targetHeaderKeyword: e.target.value })
+                updateOptions({ targetHeaderKeyword: e.target.value })
               }
               placeholder={t.targetHeaderPlaceholder}
               className="w-full h-8 px-3 border border-slate-300 rounded bg-white text-slate-800 text-xs font-mono outline-none focus:border-blue-500"
             />
+          </div>
+
+          {/* Site Templates (localStorage) */}
+          <div className="sm:col-span-2 md:col-span-4 pt-2 border-t border-slate-200 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-slate-700 font-semibold flex items-center gap-1.5">
+                <Bookmark className="w-3.5 h-3.5 text-indigo-600" />
+                <span>{t.templatesTitle}</span>
+              </span>
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  value={newTemplateName}
+                  onChange={(e) => setNewTemplateName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      handleSaveTemplate();
+                    }
+                  }}
+                  placeholder={t.templateNamePlaceholder}
+                  className="h-7 w-48 sm:w-56 px-2.5 border border-slate-300 rounded bg-white text-slate-800 text-[11px] outline-none focus:border-indigo-500"
+                />
+                <button
+                  type="button"
+                  onClick={handleSaveTemplate}
+                  disabled={!newTemplateName.trim()}
+                  className="h-7 px-2.5 inline-flex items-center gap-1 bg-indigo-600 hover:bg-indigo-700 disabled:bg-slate-300 text-white rounded text-[11px] font-medium transition-colors cursor-pointer"
+                >
+                  <Plus className="w-3 h-3" />
+                  <span>{t.saveTemplateBtn}</span>
+                </button>
+              </div>
+            </div>
+
+            {templates.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                {templates.map((tpl) => (
+                  <div
+                    key={tpl.id}
+                    className="inline-flex items-center gap-1 px-2 py-1 bg-white border border-slate-200 rounded-md shadow-2xs"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => handleApplyTemplate(tpl)}
+                      className="text-[11px] font-medium text-slate-700 hover:text-indigo-700 cursor-pointer"
+                      title={`Apply ${tpl.name}`}
+                    >
+                      {tpl.name}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteTemplate(tpl.id)}
+                      className="text-slate-400 hover:text-red-600 cursor-pointer"
+                      title={t.templateDelete}
+                    >
+                      <Trash2 className="w-3 h-3" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -299,11 +435,14 @@ export const ExtractorInput: React.FC<ExtractorInputProps> = ({
       {activeTab === 'batch' ? (
         <BatchProcessor
           options={options}
-          onSelectTableForPreview={(table, pageTitle, sourceUrl) => {
-            if (onBatchPreviewTable) {
-              onBatchPreviewTable(table, pageTitle, sourceUrl);
+          lang={lang}
+          onSelectUrlForPreview={(urlTables, pageTitle, sourceUrl) => {
+            if (onBatchPreviewUrl) {
+              onBatchPreviewUrl(urlTables, pageTitle, sourceUrl);
             }
           }}
+          onBackToAllUrls={onBackToAllBatch}
+          previewedUrl={previewedUrl}
           onBatchFinished={onBatchFinished}
         />
       ) : (

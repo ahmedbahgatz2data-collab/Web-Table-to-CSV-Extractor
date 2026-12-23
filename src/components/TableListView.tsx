@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
-import { ExtractedTable } from '../types/table.js';
-import { translations } from '../utils/i18n.js';
+import { AppLanguage, ExtractedTable } from '../types/table.js';
+import { getTranslations } from '../utils/i18n.js';
 import { tableToCsv, sanitizeFilename } from '../utils/csvExporter.js';
+import { buildTableXlsxBuffer } from '../utils/excelExporter.js';
 import JSZip from 'jszip';
 import { Archive, Table, Check, Loader2 } from 'lucide-react';
 
@@ -9,14 +10,18 @@ interface TableListViewProps {
   tables: ExtractedTable[];
   selectedTableId: string;
   onSelectTable: (id: string) => void;
+  lang: AppLanguage;
+  includeStatusTag?: boolean;
 }
 
 export const TableListView: React.FC<TableListViewProps> = ({
   tables,
   selectedTableId,
   onSelectTable,
+  lang,
+  includeStatusTag = true,
 }) => {
-  const t = translations;
+  const t = getTranslations(lang);
   const [isZipping, setIsZipping] = useState(false);
   const [zipDownloaded, setZipDownloaded] = useState(false);
 
@@ -27,9 +32,16 @@ export const TableListView: React.FC<TableListViewProps> = ({
     try {
       const zip = new JSZip();
       tables.forEach((table, index) => {
-        const csvContent = tableToCsv(table, { delimiter: ',', includeBom: true });
         const safeName = sanitizeFilename(table.name || `table_${index + 1}`);
-        zip.file(`${index + 1}_${safeName}.csv`, csvContent);
+        const csvContent = tableToCsv(table, {
+          delimiter: ',',
+          includeBom: true,
+          includeStatusTag,
+        });
+        zip.file(`csv/${index + 1}_${safeName}.csv`, csvContent);
+
+        const xlsxBuffer = buildTableXlsxBuffer(table, { includeStatusTag });
+        zip.file(`xlsx/${index + 1}_${safeName}.xlsx`, xlsxBuffer);
       });
 
       const blob = await zip.generateAsync({ type: 'blob' });
@@ -51,6 +63,15 @@ export const TableListView: React.FC<TableListViewProps> = ({
     }
   };
 
+  const getDomain = (url?: string) => {
+    if (!url || !url.startsWith('http')) return null;
+    try {
+      return new URL(url).hostname.replace(/^www\./, '');
+    } catch {
+      return null;
+    }
+  };
+
   return (
     <div className="bg-white rounded-xl border border-slate-200 shadow-sm p-4 sm:p-5">
       <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
@@ -62,7 +83,9 @@ export const TableListView: React.FC<TableListViewProps> = ({
             </span>
           </h3>
           <p className="text-xs text-slate-500 mt-0.5">
-            Select a table to preview/edit, or download all tables simultaneously
+            {lang === 'ar'
+              ? 'اختر جدولاً للمعاينة والتعديل، أو قم بتنزيل كل الجداول بصيغة XLSX و CSV داخل ملف ZIP'
+              : 'Select a table to preview/edit, or download all tables as styled XLSX & CSV in one ZIP'}
           </p>
         </div>
 
@@ -75,12 +98,12 @@ export const TableListView: React.FC<TableListViewProps> = ({
             {isZipping ? (
               <>
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                <span>Zipping tables...</span>
+                <span>{lang === 'ar' ? 'جاري الضغط...' : 'Zipping tables...'}</span>
               </>
             ) : zipDownloaded ? (
               <>
                 <Check className="w-3.5 h-3.5" />
-                <span>Downloaded!</span>
+                <span>{lang === 'ar' ? 'تم التنزيل!' : 'Downloaded!'}</span>
               </>
             ) : (
               <>
@@ -96,6 +119,7 @@ export const TableListView: React.FC<TableListViewProps> = ({
       <div className="max-h-[50vh] overflow-y-auto custom-scrollbar pr-1 grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-2.5">
         {tables.map((tbl) => {
           const isSelected = tbl.id === selectedTableId;
+          const domain = getDomain(tbl.sourceUrl);
           return (
             <div
               key={tbl.id}
@@ -115,11 +139,21 @@ export const TableListView: React.FC<TableListViewProps> = ({
                 </span>
               </div>
 
-              <div className="flex items-center gap-1.5 text-[11px] text-slate-500 mt-2 font-mono tabular-nums">
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500 mt-2 font-mono tabular-nums">
                 <span>{tbl.rowCount} rows</span>
                 <span aria-hidden="true">·</span>
                 <span>{tbl.colCount} cols</span>
+                {tbl.extractedFrom === 'embedded-json' && (
+                  <span className="px-1.5 py-0.2 bg-amber-50 text-amber-700 border border-amber-200 rounded text-[9px] font-sans font-semibold">
+                    JSON
+                  </span>
+                )}
               </div>
+              {domain && (
+                <div className="text-[10px] text-slate-400 truncate mt-1 font-mono" title={tbl.sourceUrl}>
+                  {domain}
+                </div>
+              )}
             </div>
           );
         })}

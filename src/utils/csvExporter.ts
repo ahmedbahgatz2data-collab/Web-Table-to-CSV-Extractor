@@ -1,4 +1,5 @@
 import { ExtractedTable, CsvExportOptions } from '../types/table.js';
+import { doesTableMatch } from './tableMatcher.js';
 
 /**
  * Format a single cell value for CSV/TSV according to RFC 4180
@@ -36,20 +37,33 @@ export function tableToCsv(
   const includeBom = options.includeBom ?? true;
   const quoteStrings = options.quoteStrings ?? false;
 
+  const alreadyHasStatusCol = table.headers.some(
+    (h) => h.trim().toLowerCase() === 'status_tag'
+  );
+  const hasAnyTag = Boolean(table.rowStyles?.some((s) => s?.tag || s?.hexBg));
+  const includeStatusTag =
+    Boolean(options.includeStatusTag) && !alreadyHasStatusCol && hasAnyTag;
+
+  const headers = includeStatusTag
+    ? [...table.headers, 'status_tag']
+    : table.headers;
+
   const lines: string[] = [];
 
-  // Header row
-  if (table.headers && table.headers.length > 0) {
-    const headerLine = table.headers
-      .map(h => formatCsvCell(h, delimiter, quoteStrings))
+  if (headers && headers.length > 0) {
+    const headerLine = headers
+      .map((h) => formatCsvCell(h, delimiter, quoteStrings))
       .join(delimiter);
     lines.push(headerLine);
   }
 
-  // Data rows
-  for (const row of table.rows) {
-    const rowLine = row
-      .map(cell => formatCsvCell(cell, delimiter, quoteStrings))
+  for (let i = 0; i < table.rows.length; i++) {
+    const row = table.rows[i];
+    const cells = includeStatusTag
+      ? [...row, table.rowStyles?.[i]?.tag || '']
+      : row;
+    const rowLine = cells
+      .map((cell) => formatCsvCell(cell, delimiter, quoteStrings))
       .join(delimiter);
     lines.push(rowLine);
   }
@@ -172,9 +186,14 @@ export function createMergedCsv(
     }
   }
 
-  const customHeaders = Array.from(headerSet);
+  const includeStatusTag = options.includeStatusTag ?? false;
+  const customHeaders = Array.from(headerSet).filter(
+    (h) => h.toLowerCase() !== 'status_tag'
+  );
   // Standard prefix columns
-  const standardPrefixHeaders = ['source_url', 'page_title', 'table_name'];
+  const standardPrefixHeaders = includeStatusTag
+    ? ['source_url', 'page_title', 'table_name', 'status_tag']
+    : ['source_url', 'page_title', 'table_name'];
   const fullHeaders = [...standardPrefixHeaders, ...customHeaders];
 
   const lines: string[] = [];
@@ -193,12 +212,15 @@ export function createMergedCsv(
       colIndexMap.set(h.trim(), idx);
     });
 
-    for (const row of entry.table.rows) {
-      const rowValues: string[] = [
-        entry.sourceUrl,
-        entry.pageTitle,
-        entry.table.name || 'Table',
-      ];
+    entry.table.rows.forEach((row, rIdx) => {
+      const rowValues: string[] = includeStatusTag
+        ? [
+            entry.sourceUrl,
+            entry.pageTitle,
+            entry.table.name || 'Table',
+            entry.table.rowStyles?.[rIdx]?.tag || '',
+          ]
+        : [entry.sourceUrl, entry.pageTitle, entry.table.name || 'Table'];
 
       for (const col of customHeaders) {
         const originalIndex = colIndexMap.get(col);
@@ -211,7 +233,7 @@ export function createMergedCsv(
           .map(cell => formatCsvCell(cell, delimiter, quoteStrings))
           .join(delimiter)
       );
-    }
+    });
   }
 
   const content = lines.join('\r\n');
@@ -219,21 +241,18 @@ export function createMergedCsv(
 }
 
 /**
- * Creates a merged CSV for a specific table name across batch items from scratch.
- * Filters items for tables matching targetTitle and merges them using the robust createMergedCsv logic.
+ * Creates a merged CSV for a specific table name OR similar headers across batch items.
  */
 export function createMergedCsvByTableTitle(
   items: { url: string; pageTitle?: string; tables: ExtractedTable[] }[],
   targetTitle: string,
-  options: Partial<CsvExportOptions> = {}
+  options: Partial<CsvExportOptions> = {},
+  targetHeaders?: string[]
 ): string {
-  const targetLower = targetTitle.toLowerCase().trim();
-
-  // Filter items to only include tables that match the target table title/name
   const filteredItems = items
     .map(item => ({
       ...item,
-      tables: item.tables.filter(t => t.name.toLowerCase().trim() === targetLower)
+      tables: item.tables.filter(t => doesTableMatch(t, targetTitle, targetHeaders, 0.6))
     }))
     .filter(item => item.tables.length > 0);
 

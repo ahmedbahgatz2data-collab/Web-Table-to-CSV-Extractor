@@ -1,6 +1,6 @@
 import React, { useState, useMemo } from 'react';
-import { ExtractedTable, CsvExportOptions } from '../types/table.js';
-import { translations } from '../utils/i18n.js';
+import { AppLanguage, ExtractedTable, CsvExportOptions } from '../types/table.js';
+import { getTranslations } from '../utils/i18n.js';
 import {
   tableToCsv,
   tableToTsv,
@@ -10,6 +10,7 @@ import {
   sanitizeFilename,
 } from '../utils/csvExporter.js';
 import { exportTableToXlsx } from '../utils/excelExporter.js';
+import { getReadableTextColor } from '../utils/colorUtils.js';
 import {
   Download,
   Copy,
@@ -24,23 +25,31 @@ import {
   RotateCcw,
   Sparkles,
   Archive,
-  Tag,
+  Filter,
+  ExternalLink,
 } from 'lucide-react';
 
 interface TableEditorProps {
   table: ExtractedTable;
   onUpdateTable: (updatedTable: ExtractedTable) => void;
-  onDownloadAllByTitle: (title: string, format: 'xlsx' | 'csv') => void;
+  onDownloadAllByTitle: (title: string, format: 'xlsx' | 'csv', targetHeaders?: string[]) => void;
+  lang: AppLanguage;
+  includeStatusTag?: boolean;
+  showBatchMergeButtons?: boolean;
 }
 
 export const TableEditor: React.FC<TableEditorProps> = ({
   table,
   onUpdateTable,
   onDownloadAllByTitle,
+  lang,
+  includeStatusTag = true,
+  showBatchMergeButtons = true,
 }) => {
-  const t = translations;
+  const t = getTranslations(lang);
 
   const [searchQuery, setSearchQuery] = useState('');
+  const [coloredOnly, setColoredOnly] = useState(false);
   const [editingCell, setEditingCell] = useState<{
     rowIndex: number;
     colIndex: number;
@@ -55,12 +64,33 @@ export const TableEditor: React.FC<TableEditorProps> = ({
     direction: 'asc' | 'desc';
   } | null>(null);
 
-  // Filter rows based on search query
+  // Count how many rows have row-level or cell-level color/tags
+  const coloredRowsCount = useMemo(() => {
+    let count = 0;
+    for (let i = 0; i < table.rows.length; i++) {
+      const rs = table.rowStyles?.[i];
+      const cs = table.cellStyles?.[i];
+      const hasRowStyle = Boolean(rs?.hexBg || rs?.tag || rs?.className);
+      const hasCellStyle = Boolean(cs?.some((c) => c?.hexBg || c?.tag));
+      if (hasRowStyle || hasCellStyle) count++;
+    }
+    return count;
+  }, [table.rows, table.rowStyles, table.cellStyles]);
+
+  // Filter rows based on search query & coloredOnly toggle
   const filteredRows = useMemo(() => {
     let rows = table.rows.map((row, originalIndex) => ({
       data: row,
       originalIndex,
     }));
+
+    if (coloredOnly) {
+      rows = rows.filter((r) => {
+        const rs = table.rowStyles?.[r.originalIndex];
+        const cs = table.cellStyles?.[r.originalIndex];
+        return Boolean(rs?.hexBg || rs?.tag || rs?.className || cs?.some((c) => c?.hexBg || c?.tag));
+      });
+    }
 
     if (searchQuery.trim()) {
       const q = searchQuery.toLowerCase();
@@ -73,7 +103,6 @@ export const TableEditor: React.FC<TableEditorProps> = ({
       rows.sort((a, b) => {
         const valA = a.data[sortConfig.colIndex] || '';
         const valB = b.data[sortConfig.colIndex] || '';
-        // Check if numeric
         const numA = parseFloat(valA.replace(/[^0-9.-]/g, ''));
         const numB = parseFloat(valB.replace(/[^0-9.-]/g, ''));
         if (!isNaN(numA) && !isNaN(numB)) {
@@ -86,7 +115,7 @@ export const TableEditor: React.FC<TableEditorProps> = ({
     }
 
     return rows;
-  }, [table.rows, searchQuery, sortConfig]);
+  }, [table.rows, table.rowStyles, table.cellStyles, coloredOnly, searchQuery, sortConfig]);
 
   // Handle Sort
   const handleSort = (colIndex: number) => {
@@ -105,8 +134,9 @@ export const TableEditor: React.FC<TableEditorProps> = ({
   const handleDownloadCsv = (delimiter: ',' | ';' = ',') => {
     const options: Partial<CsvExportOptions> = {
       delimiter,
-      includeBom: true, // UTF-8 BOM for Arabic in Excel
+      includeBom: true,
       quoteStrings: false,
+      includeStatusTag,
     };
     const csvContent = tableToCsv(table, options);
     const filename = `${sanitizeFilename(table.name || 'table')}.csv`;
@@ -292,7 +322,7 @@ export const TableEditor: React.FC<TableEditorProps> = ({
             />
           </div>
           {/* Metadata line without pill enclosures */}
-          <div className="flex items-center gap-2 text-xs text-slate-500 mt-1">
+          <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 mt-1">
             <span>
               {t.rowsCount}:{' '}
               <strong className="font-mono tabular-nums text-slate-700">
@@ -308,40 +338,58 @@ export const TableEditor: React.FC<TableEditorProps> = ({
             </span>
             <span aria-hidden="true">·</span>
             <span className="text-emerald-600 font-medium">
-              UTF-8 BOM (Excel جاهز)
+              UTF-8 BOM
             </span>
+            {table.extractedFrom === 'embedded-json' && (
+              <span className="px-1.5 py-0.5 bg-amber-50 text-amber-800 border border-amber-200 rounded text-[10px] font-semibold">
+                Embedded JSON
+              </span>
+            )}
+            {table.sourceUrl && table.sourceUrl.startsWith('http') && (
+              <a
+                href={table.sourceUrl}
+                target="_blank"
+                rel="noreferrer noopener"
+                className="inline-flex items-center gap-1 px-2 py-0.5 bg-slate-100 hover:bg-blue-50 text-slate-600 hover:text-blue-700 rounded border border-slate-200 font-mono text-[10px] max-w-[260px] truncate"
+                title={table.sourceUrl}
+              >
+                <span className="truncate">{(() => { try { return new URL(table.sourceUrl).hostname.replace(/^www\./, ''); } catch { return table.sourceUrl; } })()}</span>
+                <ExternalLink className="w-2.5 h-2.5 shrink-0" />
+              </a>
+            )}
           </div>
         </div>
 
         {/* Primary Action Buttons */}
         <div className="flex flex-wrap items-center gap-2">
+          {showBatchMergeButtons && (
             <div className="flex items-center gap-1.5 shrink-0">
               <button
-                onClick={() => onDownloadAllByTitle(table.name, 'xlsx')}
+                onClick={() => onDownloadAllByTitle(table.name, 'xlsx', table.headers)}
                 className="flex items-center gap-1.5 px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-medium text-xs sm:text-sm rounded-lg shadow-xs transition-colors cursor-pointer"
-                title="Download all instances across all URLs as Excel (.xlsx) with colors"
+                title={t.smartMatchHint}
               >
                 <Archive className="w-4 h-4" />
                 <span>All '{table.name}' (Excel)</span>
               </button>
               <button
-                onClick={() => onDownloadAllByTitle(table.name, 'csv')}
+                onClick={() => onDownloadAllByTitle(table.name, 'csv', table.headers)}
                 className="flex items-center gap-1 px-3 py-2 bg-indigo-100 hover:bg-indigo-200 text-indigo-900 font-medium text-xs sm:text-sm rounded-lg transition-colors cursor-pointer"
-                title="Download all instances across all URLs as CSV"
+                title={t.smartMatchHint}
               >
                 <span>All '{table.name}' (CSV)</span>
               </button>
             </div>
-
+          )}
 
           {/* Download Excel (.xlsx) with Preserved Colors */}
           <button
-            onClick={() => exportTableToXlsx(table)}
+            onClick={() => exportTableToXlsx(table, undefined, { includeStatusTag })}
             className="flex items-center gap-2 px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-medium text-xs sm:text-sm rounded-lg shadow-xs transition-colors shrink-0 cursor-pointer"
-            title="Download formatted Excel workbook with colored rows and custom styling preserved"
+            title={t.excelArabicNote}
           >
             <FileSpreadsheet className="w-4 h-4" />
-            <span>Download Excel (.xlsx)</span>
+            <span>{t.downloadXlsx}</span>
           </button>
 
           {/* Download CSV with BOM (Direct) */}
@@ -404,16 +452,35 @@ export const TableEditor: React.FC<TableEditorProps> = ({
 
       {/* Table Toolbar (Search & Operations) */}
       <div className="p-3 sm:px-5 bg-slate-50/70 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3 text-xs">
-        {/* Search Input */}
-        <div className="relative w-full sm:w-64">
-          <Search className="w-3.5 h-3.5 text-slate-400 absolute top-1/2 -translate-y-1/2 start-3" />
-          <input
-            type="text"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder={t.searchInTable}
-            className="w-full h-8 ps-8 pe-3 rounded-md bg-white border border-slate-300 focus:border-blue-500 focus:ring-1 focus:ring-blue-500 text-xs text-slate-800 outline-none"
-          />
+        {/* Search Input & Colored Filter */}
+        <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+          <div className="relative w-full sm:w-64">
+            <Search className="w-3.5 h-3.5 text-slate-400 absolute top-1/2 -translate-y-1/2 start-3" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder={t.searchInTable}
+              className="w-full h-8 ps-8 pe-3 rounded-md bg-white border border-slate-300 focus:border-blue-500 focus:ring-1 focus:ring-blue-500 text-xs text-slate-800 outline-none"
+            />
+          </div>
+
+          {coloredRowsCount > 0 && (
+            <button
+              type="button"
+              onClick={() => setColoredOnly((v) => !v)}
+              className={`h-8 inline-flex items-center gap-1.5 px-2.5 rounded-md border text-xs font-medium transition-colors cursor-pointer ${
+                coloredOnly
+                  ? 'bg-amber-100 border-amber-400 text-amber-900'
+                  : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-100'
+              }`}
+            >
+              <Filter className="w-3 h-3" />
+              <span>
+                {coloredOnly ? t.filterColoredOnly : t.filterAllRows} ({coloredRowsCount})
+              </span>
+            </button>
+          )}
         </div>
 
         {/* Action Controls */}
@@ -528,14 +595,15 @@ export const TableEditor: React.FC<TableEditorProps> = ({
                   colSpan={table.headers.length + 2}
                   className="py-12 text-center text-slate-400 italic"
                 >
-                  {searchQuery
-                    ? 'لا توجد نتائج مطابقة لبحثك'
-                    : 'الجدول لا يحتوي على أي صفوف'}
+                  {searchQuery || coloredOnly
+                    ? t.noMatchingRows
+                    : t.noRowsInTable}
                 </td>
               </tr>
             ) : (
               filteredRows.map(({ data: row, originalIndex }, displayRowIndex) => {
                 const rowStyle = table.rowStyles?.[originalIndex];
+                const rowCellStyles = table.cellStyles?.[originalIndex];
                 const tag = rowStyle?.tag || rowStyle?.className || '';
                 const hexBg = rowStyle?.hexBg;
                 const hexColor = rowStyle?.hexColor;
@@ -545,7 +613,7 @@ export const TableEditor: React.FC<TableEditorProps> = ({
 
                 const customRowStyle: React.CSSProperties = hexBg ? {
                   backgroundColor: `#${hexBg}2A`,
-                  borderLeft: `4px solid #${hexBg}`,
+                  borderInlineStart: `4px solid #${hexBg}`,
                 } : {};
 
                 return (
@@ -555,9 +623,9 @@ export const TableEditor: React.FC<TableEditorProps> = ({
                     className={`transition-colors group ${
                       !hexBg ? (
                         isNotRecommended
-                          ? 'bg-amber-50/80 hover:bg-amber-100/70 border-l-4 border-l-amber-500'
+                          ? 'bg-amber-50/80 hover:bg-amber-100/70 border-s-4 border-s-amber-500'
                           : isWarning
-                          ? 'bg-red-50/60 hover:bg-red-100/60 border-l-4 border-l-red-500'
+                          ? 'bg-red-50/60 hover:bg-red-100/60 border-s-4 border-s-red-500'
                           : 'hover:bg-blue-50/30'
                       ) : 'hover:brightness-95'
                     }`}
@@ -570,7 +638,7 @@ export const TableEditor: React.FC<TableEditorProps> = ({
                           <span
                             style={{
                               backgroundColor: `#${hexBg}`,
-                              color: hexColor ? `#${hexColor}` : '#1e293b',
+                              color: `#${hexColor || getReadableTextColor(hexBg)}`,
                             }}
                             className="text-[9px] px-1 py-0.5 rounded font-semibold whitespace-nowrap leading-none shadow-2xs border border-black/10"
                             title={`Detected Color: #${hexBg}${tag ? ` (${tag})` : ''}`}
@@ -592,6 +660,9 @@ export const TableEditor: React.FC<TableEditorProps> = ({
                     const isEditing =
                       editingCell?.rowIndex === originalIndex &&
                       editingCell?.colIndex === colIndex;
+                    const cellStyle = rowCellStyles?.[colIndex];
+                    const cellBg = cellStyle?.hexBg;
+                    const cellFg = cellStyle?.hexColor || (cellBg ? getReadableTextColor(cellBg) : undefined);
 
                     // Numeric detection for right-alignment and tabular font
                     const isNumeric =
@@ -599,16 +670,26 @@ export const TableEditor: React.FC<TableEditorProps> = ({
                       cellVal.trim().length > 0 &&
                       !cellVal.includes(' ');
 
+                    const inlineCellStyle: React.CSSProperties | undefined = cellBg
+                      ? {
+                          backgroundColor: `#${cellBg}`,
+                          color: cellFg ? `#${cellFg}` : undefined,
+                        }
+                      : cellFg
+                      ? { color: `#${cellFg}` }
+                      : undefined;
+
                     return (
                       <td
                         key={colIndex}
                         onClick={() =>
                           handleStartCellEdit(originalIndex, colIndex, cellVal)
                         }
+                        style={inlineCellStyle}
                         className={`px-3 py-2 border-r border-slate-200 cursor-pointer min-w-[110px] max-w-[280px] truncate ${
                           isNumeric ? 'text-end font-mono tabular-nums' : 'text-start'
                         }`}
-                        title={cellVal}
+                        title={cellStyle?.tag ? `${cellVal} [${cellStyle.tag}]` : cellVal}
                       >
                         {isEditing ? (
                           <input
@@ -626,7 +707,11 @@ export const TableEditor: React.FC<TableEditorProps> = ({
                         ) : (
                           <span
                             className={
-                              cellVal ? 'text-slate-800' : 'text-slate-300 italic'
+                              cellVal
+                                ? cellBg
+                                  ? 'font-medium'
+                                  : 'text-slate-800'
+                                : 'text-slate-300 italic'
                             }
                           >
                             {cellVal || '-'}

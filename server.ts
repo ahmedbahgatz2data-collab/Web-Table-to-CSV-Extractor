@@ -98,14 +98,21 @@ app.post('/api/extract', async (req, res) => {
     const result = extractTablesFromHtml(targetHtml, options);
     resolvedTitle = result.pageTitle || 'Extracted Tables';
 
+    const enrichedTables = result.tables.map((t) => ({
+      ...t,
+      sourceUrl,
+      pageTitle: resolvedTitle,
+    }));
+
     return res.json({
       success: true,
       pageTitle: resolvedTitle,
       sourceUrl,
-      tableCount: result.tables.length,
-      tables: result.tables,
+      tableCount: enrichedTables.length,
+      tables: enrichedTables,
       hops: hopTrace,
       usedStealth,
+      jsRenderedLikely: result.jsRenderedLikely,
     });
   } catch (error: unknown) {
     const err = error as Error;
